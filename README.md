@@ -36,11 +36,103 @@ When replacing it, keep what the reports rely on (a first attempt, closed PR #4,
 - The cookie keeps `SameSite=None; Secure` (the game runs inside other sites' frames) and a 2-hour lifetime.
 
 ## Logging Events
-Each log is sent with a number of fields required by [simplelog](https://github.com/fielddaylab/simplelog). Simple log allows for a custom field called event_data_complex along with its category enumerator:
-  event_custom: category enumerator
-  event_data_complex: JSON.stringify(log_data)
-Each log_data is a JSON object for that specific category as defined below.
-Note: Note: event_custom will always map to a string of the event name. For example, if an event called FOO had a field of "event_custom", its value would be a string "FOO". Not all events have this field.
+
+Jo Wilder logs through the [opengamedata-log-js](https://github.com/opengamedata/ogd-log-js)
+package (`3.0.0-rc1`), emitting the **OpenGameData 1.0 event schema**. The
+endpoint and schema version are inherited from the package and are not set by
+the game.
+
+Every event still funnels through `send_log()` in `src/utils/log_events.js`, and
+the flattened `log_data` object is preserved verbatim inside `event_data` as
+`event_data_complex`, so every query written against the simplelog era still
+resolves. The per-event payload documentation below is unchanged.
+
+### OGD 1.0 data schema
+
+Elements the game populates, beyond the required
+`game_id` / `session_id` / `timestamp` / `source_version` / `schema_version` / `log_version`:
+
+| Element | Scope | Value |
+| --- | --- | --- |
+| `event_id` | per event | Standard catalog code; see [Event Categories](#event-categories) |
+| `event_name` | per event | The game's own event name (the `LOG_*` enum name) |
+| `event_data` | per event | The flattened `log_data`, verbatim, as `event_data_complex` |
+| `game_segment` | per event | `{ "level": <int\|null>, "room": <string\|null> }` — see below |
+| `game_time` | per event | Seconds since session start (set by the package) |
+| `session_sequence_index` | per event | Event ordinal within the session (set by the package) |
+| `player_id` | per session | The `player_id` URL parameter, when present (see [Study recruitment](#study-recruitment)) |
+| `player_history` | per session | `{ "cp": <int>, "q": <int> }` — see below |
+| `platform` | per session | `{ "user_agent": "..." }` (set by the package) |
+
+Not sent: **`game_state`** (see below — Jo Wilder's state *is* its location, and
+that belongs in `game_segment`), `game_configuration` (no developer-set
+simulation parameters; it would ship an empty object on every request),
+`condition`, `instance_id`, `authoritative_timestamp`, `private_metadata`.
+
+#### `game_segment` — where the player is
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `level` | int \| null | The notebook save-code index. **Legitimately `null`** until the player first opens the notebook. |
+| `room` | string \| null | The current room, e.g. `"historicalsociety.collection"`. |
+
+**Why the room is here and not in `game_state`.** The standard names
+`game_segment` as the home for structural location, and `game_state` as the
+state of the game *before* the event. A room id is location, not state. Jo
+Wilder already puts `room_fqid` on every event inside `event_data`, so copying
+it into a parallel `game_state` would duplicate it — measured at **+8.31%** for
+information already on the wire. Lifting it into `game_segment` instead costs
+**+2.61%** and puts it where queries expect it.
+
+Two details worth knowing:
+
+- **The `"tunic."` prefix is stripped.** Every fqid in the game begins with it,
+  so it carries no information and costs 6 bytes on every event. The full,
+  unmodified `room_fqid` remains in `event_data` for anyone who wants it verbatim.
+- **`game_segment` is now sent on every event.** The migration only sent it when
+  `level` was non-null, so the whole opening stretch of a session — before the
+  notebook is first opened — reported no location at all. Those events now
+  report the room.
+
+#### `player_history` — cumulative progress
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `cp` | int | Checkpoints reached this session. |
+| `q` | int | Quiz questions answered. |
+
+#### Measured cost
+
+Enrichment was gated on a measurement, not an estimate: `make bytes` replays a
+representative session through both the branch-head and the enriched bundle and
+sums the real captured POST bodies.
+
+| | bytes | per event |
+| --- | --- | --- |
+| baseline (`event_id` + level-only `game_segment`) | 89,195 | 883.1 |
+| enriched | 100,105 | 991.1 |
+| **delta** | **+10,910** | **+12.23%** |
+
+Per field, probed against the baseline: `game_segment.room` +2.61%,
+`player_history` +5.43%. Dropped: `game_state` carrying a room copy (+8.31%,
+duplicating `event_data`) and `game_configuration` (+2.96% for an empty object).
+
+The shipped fields sum to less than the total because the enriched build also
+sends `game_segment` on null-level events that previously carried none — that
+gap is new location coverage, not an accounting error.
+
+Representative session: 1 STARTGAME + 4 rooms × (1 CHECKPOINT + 14 HOVER + 5
+CLICK + 3 CUTSCENE_CLICK) + a quiz (QUIZSTART + QUIZ + 4 QUIZQUESTION + QUIZEND)
++ 1 ENDGAME = 101 events. Hovers dominate, as they do in real play — the enum
+devotes nine codes to them and hovering is how the player reads a room.
+
+#### Study recruitment
+
+A `player_id` URL parameter is validated against `/^([a-zA-Z][0-9]{3})$/`; an
+invalid value **redirects the browser** to
+`https://fielddaylab.wisc.edu/studies/jowilder`. This is game behaviour and is
+preserved. A valid value feeds the 1.0 `player_id` element directly — it is not
+duplicated into `game_segment` or `event_data`.
 
 #### Change Log
 Versions:
@@ -54,33 +146,49 @@ Versions:
 8. Add "quiz_number" to [quiz](#quiz) (7/23/2020). Quiz questions subject to change, but now there is a quiz after each chapter end.
 9. Add [quizquestion](#quizquestion) log (#22) (7/29/2020).
 9. Add [quizstart](#quizstart) and [quizend](#quizend) logs (#23,#24) (8/03/2020).
+10. Ported to opengamedata-log-js 3.0.0-rc1, OGD 1.0 schema; `level` moved from the payload into `game_segment`, `event_id` added
+11. OGD 1.0 enrichment: `game_segment.room` added (and `game_segment` now sent on null-level events), `player_history` added
 
 ### Event Categories
-0. [checkpoint](#checkpoint)
-1. [startgame](#startgame)
-1. [endgame](#endgame)
-1. [navigate_click](#navigate_click)
-1. [notebook_click](#notebook_click)
-1. [map_click](#map_click)
-1. [notification_click](#notification_click)
-1. [object_click](#object_click)
-1. [observation_click](#observation_click)
-1. [person_click](#person_click)
-1. [cutscene_click](#cutscene_click)
-1. [wildcard_click](#wildcard_click)
-1. [navigate_hover](#navigate_hover)
-1. [notebook_hover](#notebook_hover)
-1. [map_hover](#map_hover)
-1. [notification_hover](#notification_hover)
-1. [object_hover](#object_hover)
-1. [observation_hover](#observation_hover)
-1. [person_hover](#person_hover)
-1. [cutscene_hover](#cutscene_hover)
-1. [wildcard_hover](#wildcard_hover)
-1. [quiz](#quiz)
-1. [quizquestion](#quizquestion)
-1. [quizstart](#quizstart)
-1. [quizend](#quizend)
+
+`event_custom` (the index) is the wire value the game sends; `event_id` is the
+standard catalog code the logger attaches.
+
+| index | Event | `event_id` | Standard catalog type |
+| --- | --- | --- | --- |
+| 0 | [checkpoint](#checkpoint) | 3000 | Segmentation → GlobalGameplaySegments → StartGlobalSegment |
+| 1 | [startgame](#startgame) | 1100 | Meta → SessionLifecycle → SessionStarted |
+| 2 | [endgame](#endgame) | 1103 | Meta → SessionLifecycle → SessionEnded |
+| 3 | [navigate_click](#navigate_click) | 4402 | PlayerAction → Navigation → EnterArea |
+| 4 | [notebook_click](#notebook_click) | 4701 | PlayerAction → InterfaceStructuralNavigation → OpenInterface |
+| 5 | [map_click](#map_click) | 4404 | PlayerAction → Navigation → SetDestination |
+| 6 | [notification_click](#notification_click) | 4202 | PlayerAction → PointAndClick → ActivateObject |
+| 7 | [object_click](#object_click) | 4200 | PlayerAction → PointAndClick → SelectObject |
+| 8 | [observation_click](#observation_click) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 9 | [person_click](#person_click) | 2110 | NarrativeCommunication → Dialog → StartDialog |
+| 10 | [cutscene_click](#cutscene_click) | 2113 | NarrativeCommunication → Dialog → AdvanceDialog |
+| 11 | [wildcard_click](#wildcard_click) | 4202 | PlayerAction → PointAndClick → ActivateObject |
+| 12 | [navigate_hover](#navigate_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 13 | [notebook_hover](#notebook_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 14 | [map_hover](#map_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 15 | [notification_hover](#notification_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 16 | [object_hover](#object_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 17 | [observation_hover](#observation_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 18 | [person_hover](#person_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 19 | [cutscene_hover](#cutscene_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 20 | [wildcard_hover](#wildcard_hover) | 4204 | PlayerAction → PointAndClick → InspectObject |
+| 21 | [quiz](#quiz) | 2115 | NarrativeCommunication → Dialog → ChoicesDisplayed |
+| 22 | [quizquestion](#quizquestion) | 2116 | NarrativeCommunication → Dialog → ChoiceSelected |
+| 23 | [quizstart](#quizstart) | 2101 | NarrativeCommunication → Dialog → EnterDialog |
+| 24 | [quizend](#quizend) | 2102 | NarrativeCommunication → Dialog → ExitDialog |
+
+**The nine hover events deliberately share 4204 (`InspectObject`).** A hover is
+the player looking at something without committing to it, and the standard has
+one verb for that; what was hovered is already in `event_name` and the payload's
+`subtype`/`fqid`. The *clicks* are where the catalog earns its keep — they fan
+out across navigation, interface, dialog and point-and-click families rather
+than collapsing into one code.
+
 
 ### Enumerators and Constants
 1. [Event Categories](#EventCategories)

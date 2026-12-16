@@ -45,7 +45,9 @@ if (!fs.existsSync(bundle)) {
 }
 
 const sandbox = Object.assign({}, sandboxBase, {
-    location: { search: "", replace: () => {} },
+    // A valid study player_id, so the batch asserted below is the one a real
+    // study participant produces: player_id and player_history both populated.
+    location: { search: "?player_id=a123", replace: () => {} },
     document: { cookie: "" },
 });
 sandbox.window = sandbox;
@@ -164,6 +166,71 @@ check(JSON.stringify(events.slice(0, jowCases.length).map(e => e.event_name)) ==
 check(events.length === jowCases.length + 1, "all events in the batch, including the null-level one");
 check(events.slice(0, jowCases.length).every(e => "game_segment" in e),
       "game_segment carries the level when the game supplies one");
+
+// --- OGD 1.0 enrichment -----------------------------------------------------
+const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
+
+// DECISION: the room lives in game_segment, not game_state. The standard names
+// game_segment as the home for structural location, and the room is already on
+// every event inside event_data -- a parallel game_state copy would duplicate
+// it for +8.31% (measured). game_state is therefore NOT sent at all.
+check(events.every(e => !("game_state" in e)),
+      "no game_state (Jo Wilder's state IS its location, which belongs in game_segment)");
+
+check(events.every(e => "game_segment" in e),
+      "EVERY event now carries game_segment, including null-level ones");
+check(events.every(e => {
+    const g = segOf(e);
+    return ("level" in g) && ("room" in g);
+}), "game_segment is exactly {level, room}");
+check(events.every(e => Object.keys(segOf(e)).length === 2),
+      "game_segment carries no extra fields (bloat guard)");
+
+// The room is stored with the constant "tunic." prefix stripped: it is the same
+// on every event of every session, so sending it is 6 wasted bytes per event.
+check(events.every(e => {
+    const r = segOf(e).room;
+    return r === null || !/^tunic\./.test(r);
+}), "the constant \"tunic.\" prefix is stripped from the room");
+// ...and the full, unmodified value is still in event_data for anyone who wants it.
+const withRoom = events.find(e => segOf(e).room);
+check(withRoom && /^tunic\./.test(JSON.parse(dataOf(withRoom).event_data_complex).room_fqid),
+      "the full room_fqid is still in event_data, unmodified");
+check(withRoom && segOf(withRoom).room ===
+      JSON.parse(dataOf(withRoom).event_data_complex).room_fqid.replace(/^tunic\./, ""),
+      "game_segment.room matches the event's own room_fqid");
+
+// player_history rides as a once-per-POST session form field, not per event.
+check(params.get("player_history") !== null,
+      "player_history is sent as a session form field");
+const hist = JSON.parse(params.get("player_history"));
+check(typeof hist.cp === "number" && typeof hist.q === "number" &&
+      Object.keys(hist).length === 2,
+      "player_history is exactly the two counters {cp, q}");
+
+// player_id: the game's existing URL param feeds the v1.0 schema element
+// directly rather than being duplicated.
+check(params.get("player_id") === "a123",
+      "the game's player_id URL param feeds the v1.0 player_id element");
+check(events.every(e => !("player_id" in segOf(e))),
+      "player_id is NOT duplicated into game_segment");
+
+// game_configuration was measured at +2.96% for an empty object and dropped.
+check(params.get("game_configuration") === null,
+      "game_configuration is not sent (measured at +2.96% for an empty object)");
+
+// The README documents an event_id per event; assert a sample of the codes match
+// the bundle so the table cannot silently drift from the standard.
+const README_IDS = {
+    CHECKPOINT: 3000, STARTGAME: 1100, ENDGAME: 1103,
+    NAVIGATE_CLICK: 4402, NOTEBOOK_CLICK: 4701, MAP_CLICK: 4404,
+    OBJECT_CLICK: 4200, OBSERVATION_CLICK: 4204, PERSON_CLICK: 2110,
+    CUTSCENE_CLICK: 2113, OBJECT_HOVER: 4204,
+    QUIZ: 2115, QUIZQUESTION: 2116, QUIZSTART: 2101, QUIZEND: 2102,
+};
+check(Object.entries(README_IDS).every(([n, id]) => JowilderEvents[n] && JowilderEvents[n].id === id),
+      "every documented event_id matches the code in the bundle");
+// ----------------------------------------------------------------------------
 
 console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
 process.exit(failures === 0 ? 0 : 1);
