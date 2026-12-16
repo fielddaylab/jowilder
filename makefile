@@ -14,7 +14,7 @@ EXCLUDES := --exclude=./.git --exclude=./.github --exclude=./.gitignore --exclud
 	--exclude=./rsync-exclude --exclude=./node_modules --exclude=./test \
 	--exclude=./package.json --exclude=./package-lock.json --exclude=./philserver.sh
 
-.PHONY: build clean run server bundle test
+.PHONY: build clean run server bundle test bytes
 
 node_modules:
 	npm ci
@@ -27,6 +27,12 @@ bundle: node_modules
 # Checks the bundled logger produces the expected OGD 1.0 request. No network.
 test: bundle
 	node test/ogdlog.smoke.js
+
+# Measures the OGD 1.0 enrichment cost in real captured POST bytes, baseline
+# (OGD1.0 branch head) vs enriched (working tree). Exits non-zero over the 20%
+# gate. Needs git history, so it runs from a clone rather than a tarball.
+bytes: bundle
+	node test/ogdbytes.js
 
 build: bundle
 	rm -rf $(OUT) && mkdir -p $(OUT)

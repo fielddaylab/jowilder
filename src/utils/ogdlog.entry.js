@@ -98,11 +98,40 @@ function slog(app_id, app_version) {
     self.events = JowilderEvents;
     self.eventsByCode = JOWILDER_BY_CODE;
 
+    // --- OGD 1.0 enrichment --------------------------------------------------
+    // Jo Wilder is unusual in this batch: the single most valuable "where is the
+    // player" signal, `room_fqid`, is ALREADY on every event inside
+    // event_data_complex (get_log_data() puts it there). So the interesting
+    // question is not what to add but where it belongs.
+    //
+    // DECISION: the room goes in game_segment, NOT game_state. The standard
+    // names game_segment as the home for structural location, and jowilder's
+    // game_segment currently carries only the notebook save-code level -- which
+    // is progression, not place. game_state is for the state of the game at the
+    // instant before the event, and a room id is not that.
+    //
+    // The room is stored SHORT: jowilder's fqids are ~40 characters and all
+    // begin "tunic." (e.g. "tunic.historicalsociety.collection_flag"). The
+    // prefix is constant across every event of every session, so it is stripped
+    // -- 6 bytes per event for no information loss, and the full value remains
+    // in event_data for anyone who wants it verbatim.
+    self.segment = { level: null, room: null };
+
+    // player_history: cumulative progress the player cannot see in-session.
+    //   cp = checkpoints reached, q = quiz questions answered
+    self.history = { cp: 0, q: 0 };
+
     // simplelog appended &player_id=... to the request URL; the package carries
-    // the same value as the OGD user id.
-    if (self.player_id) {
-        self.logger.setUserId(self.player_id);
-    }
+    // the same value as the OGD user id. NOTE: the game's existing player_id URL
+    // param IS the v1.0 `player_id` schema element -- it is fed straight through
+    // via setUserId() rather than being duplicated into game_state.
+    // setUserId's second argument becomes the `player_history` form field, and
+    // it is sent whether or not a player_id is present.
+    self.pushHistory = function () {
+        self.logger.setUserId(self.player_id, self.history);
+    };
+    self.pushHistory();
+    // ------------------------------------------------------------------------
 
     // Jo Wilder identifies events only by the numeric event_custom code.
     self.resolveEvent = function (data) {
@@ -122,10 +151,30 @@ function slog(app_id, app_version) {
             return;
         }
 
+        // --- enrichment: read location out of the payload already in flight ---
+        // The room is in event_data_complex on every event; lift it into
+        // game_segment, where the standard puts structural location.
+        let payload = null;
+        if (typeof data.event_data_complex === "string") {
+            try { payload = JSON.parse(data.event_data_complex); } catch (e) { payload = null; }
+        } else if (data.event_data_complex && typeof data.event_data_complex === "object") {
+            payload = data.event_data_complex;
+        }
+        if (payload && typeof payload.room_fqid === "string" && payload.room_fqid) {
+            // every fqid is prefixed "tunic." -- constant, so not worth sending
+            self.segment.room = payload.room_fqid.replace(/^tunic\./, "");
+        }
+
         // send_log() sets level from the notebook save code, and it can legitimately
         // be null; only set a segment when there is a real value.
         if (data.level !== undefined && data.level !== null) {
-            self.logger.setGameSegment({ level: data.level });
+            self.segment.level = data.level;
+        }
+        // game_segment is sent when EITHER the level or the room is known. The
+        // original port only set it for a non-null level; a room-only event now
+        // still reports where it happened.
+        if (self.segment.level !== null || self.segment.room !== null) {
+            self.logger.setGameSegment(self.segment);
         }
 
         // Preserve the exact payload the game assembled, minus the routing
@@ -137,6 +186,11 @@ function slog(app_id, app_version) {
         }
 
         self.logger.logEvent(evt.id, evt.name, event_data);
+
+        // advance the cumulative counters after the event
+        if (evt.name === "CHECKPOINT") { self.history.cp++; self.pushHistory(); }
+        if (evt.name === "QUIZQUESTION") { self.history.q++; self.pushHistory(); }
+        // ---------------------------------------------------------------------
     };
 
     self.flush = function () {
