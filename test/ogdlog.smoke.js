@@ -114,19 +114,25 @@ check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
       "schema version is the package default (" + DEFAULT_SCHEMA + "), not overridden");
 
 // Jo Wilder's send_log() shape, for a representative spread of its enum codes.
-// The numeric code is the ONLY event identifier on the wire, so each is checked
-// back to its expected name.
+// The numeric code is the ONLY event identifier on the wire, so each case pins
+// the code -> name -> OGD event_id chain end to end. Asserting the event_id by
+// its enum PATH (not just `typeof === "number"`) is what makes this a real
+// check: both this test and src/utils/ogdlog.entry.js read the same
+// JOWILDER_EVENT_TABLE, so a wrong-but-valid mapping would satisfy a type check
+// in both places and ship silently. Stating the expected path per code breaks
+// that agreement.
+const E = OGDEvents;
 const jowCases = [
-    [0,  "CHECKPOINT"],
-    [1,  "STARTGAME"],
-    [3,  "NAVIGATE_CLICK"],
-    [7,  "OBJECT_CLICK"],
-    [9,  "PERSON_CLICK"],
-    [16, "OBJECT_HOVER"],
-    [21, "QUIZ"],
-    [22, "QUIZQUESTION"],
-    [24, "QUIZEND"],
-    [2,  "ENDGAME"],
+    [0,  "CHECKPOINT",     E.Segmentation.GlobalGameplaySegments.StartGlobalSegment],
+    [1,  "STARTGAME",      E.Meta.SessionLifecycle.SessionStarted],
+    [3,  "NAVIGATE_CLICK", E.PlayerAction.Navigation.EnterArea],
+    [7,  "OBJECT_CLICK",   E.PlayerAction.PointAndClick.SelectObject],
+    [9,  "PERSON_CLICK",   E.NarrativeCommunication.Dialog.StartDialog],
+    [16, "OBJECT_HOVER",   E.PlayerAction.PointAndClick.InspectObject],
+    [21, "QUIZ",           E.NarrativeCommunication.Dialog.ChoicesDisplayed],
+    [22, "QUIZQUESTION",   E.NarrativeCommunication.Dialog.ChoiceSelected],
+    [24, "QUIZEND",        E.NarrativeCommunication.Dialog.ExitDialog],
+    [2,  "ENDGAME",        E.Meta.SessionLifecycle.SessionEnded],
 ];
 for (const [code] of jowCases) {
     mySlog.log({ level: 3, event: "CUSTOM", event_custom: code,
@@ -148,11 +154,11 @@ check(req.method === "POST", "POSTs");
 check(url.searchParams.get("game_id") === "JOWILDER", "game_id=JOWILDER");
 check(params.get("log_version") === "1", "log_version sent as a session form field");
 check(params.get("session_id") && params.get("session_id").length === 17, "17-digit session_id");
-check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
 check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
 check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
 
 const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
 check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data into game_segment");
 check(events.every(e => dataOf(e).event_data_complex !== undefined),
       "the game's own event_data_complex payload is passed through untouched");
@@ -164,6 +170,82 @@ check(JSON.stringify(events.slice(0, jowCases.length).map(e => e.event_name)) ==
 check(events.length === jowCases.length + 1, "all events in the batch, including the null-level one");
 check(events.slice(0, jowCases.length).every(e => "game_segment" in e),
       "game_segment carries the level when the game supplies one");
+
+// --- each event's ACTUAL code, paired by position AND name -----------------
+// The legacy numeric code is the only identifier the game sends, so this asserts
+// the whole chain: event_custom N -> the right name -> the right OGD event_id.
+// Both name and code are checked together so a reordering of the enum table
+// fails loudly rather than silently asserting the wrong row.
+jowCases.forEach(([code, name, id], i) => {
+    const e = events[i] || {};
+    check(e.event_name === name && e.event_id === id,
+          "event_custom " + code + " -> " + name + " carrying event_id " + id +
+          " (got " + e.event_name + "/" + e.event_id + ")");
+});
+
+// --- literal pins: catch a silent upstream RENUMBERING ---------------------
+// Every assertion above is expressed in enum paths, so it follows the package
+// wherever it goes -- if opengamedata-log-js renumbered SessionStarted, the game
+// and this test would move together and nothing would fail, while every
+// already-collected row in the database kept the old code. These literals are
+// the only check that can see that happen. There is no documented code table in
+// this repo's README.md to assert against, so the literal lives here with the
+// enum it must equal named beside it.
+// Verified against opengamedata-log-js 3.0.0-rc1 (package.json dependency).
+check(OGDEvents.Meta.SessionLifecycle.SessionStarted === 1100,
+      "package code pin: Meta.SessionLifecycle.SessionStarted === 1100");
+check(OGDEvents.Meta.SessionLifecycle.SessionEnded === 1103,
+      "package code pin: Meta.SessionLifecycle.SessionEnded === 1103");
+check(OGDEvents.Segmentation.GlobalGameplaySegments.StartGlobalSegment === 3000,
+      "package code pin: Segmentation.GlobalGameplaySegments.StartGlobalSegment === 3000");
+check(OGDEvents.PlayerAction.Navigation.EnterArea === 4402,
+      "package code pin: PlayerAction.Navigation.EnterArea === 4402");
+check(OGDEvents.PlayerAction.PointAndClick.SelectObject === 4200,
+      "package code pin: PlayerAction.PointAndClick.SelectObject === 4200");
+check(OGDEvents.PlayerAction.PointAndClick.InspectObject === 4204,
+      "package code pin: PlayerAction.PointAndClick.InspectObject === 4204");
+check(OGDEvents.NarrativeCommunication.Dialog.StartDialog === 2110,
+      "package code pin: NarrativeCommunication.Dialog.StartDialog === 2110");
+check(OGDEvents.NarrativeCommunication.Dialog.ChoicesDisplayed === 2115,
+      "package code pin: NarrativeCommunication.Dialog.ChoicesDisplayed === 2115");
+check(OGDEvents.NarrativeCommunication.Dialog.ChoiceSelected === 2116,
+      "package code pin: NarrativeCommunication.Dialog.ChoiceSelected === 2116");
+check(OGDEvents.NarrativeCommunication.Dialog.ExitDialog === 2102,
+      "package code pin: NarrativeCommunication.Dialog.ExitDialog === 2102");
+
+// --- payload VALUES, not just presence -------------------------------------
+// Every log() call above passed level: 3, and the adapter must move it into the
+// game segment rather than drop it. Asserting the VALUE (not just the key)
+// proves the level the game set is the level that reaches the wire.
+check(events.slice(0, jowCases.length).every(e => segOf(e).level === 3),
+      "game_segment carries level 3 -- the level every coded log() call above set");
+
+// The game's own payload must round-trip verbatim: each case passed its own
+// numeric code plus a room_fqid, so assert both came back per event.
+check(jowCases.every(([code], i) => {
+    const payload = JSON.parse(dataOf(events[i]).event_data_complex);
+    return payload.code === code && payload.room_fqid === "tunic.historicalsociety";
+}), "every event's event_data_complex round-trips its own code and room_fqid");
+
+// The null-level event: a null notebook save code is legitimate here, and
+// entry.js deliberately skips setGameSegment() for it. VERIFIED BEHAVIOUR (not
+// an assumption): game_segment is STICKY session state inside the package --
+// setGameSegment() persists until changed rather than being set per event -- so
+// this event inherits the level 3 set by the previous call rather than carrying
+// no segment at all. Confirmed by probing the built bundle directly: a
+// null-level event logged FIRST, with no prior setGameSegment(), emits
+// game_segment: undefined; logged after a level-3 event it reports level 3.
+// Asserted as-is rather than "fixed": the adapter is right not to write a bogus
+// segment, and the stickiness belongs to opengamedata-log-js, not to this game.
+const nullLevelEvent = events[jowCases.length];
+check(nullLevelEvent && segOf(nullLevelEvent).level === 3,
+      "the null-level event inherits the last set segment (level 3) -- the package's " +
+      "game_segment is sticky session state, and entry.js sets no segment for a null level");
+check(JSON.parse(dataOf(nullLevelEvent).event_data_complex).note === "null level",
+      "the null-level event still round-trips its event_data payload");
+check(nullLevelEvent.event_name === "STARTGAME" &&
+      nullLevelEvent.event_id === OGDEvents.Meta.SessionLifecycle.SessionStarted,
+      "the null-level event still resolves its code correctly (event_custom 1 -> STARTGAME/1100)");
 
 console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
 process.exit(failures === 0 ? 0 : 1);
