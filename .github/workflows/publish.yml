@@ -21,8 +21,15 @@ jobs:
       artifact: jowilder-${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
+      # Added with the OGD logger 1.0 port: `make build` now bundles the
+      # opengamedata-log-js package with esbuild, so the build needs Node.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
       - name: Build
         run: make build
+      - name: Logger smoke test
+        run: make test
       - uses: actions/upload-artifact@v7
         with:
           name: jowilder-${{ github.sha }}

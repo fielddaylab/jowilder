@@ -2,3 +2,7 @@
 *.swp
 philserver.sh
 /dist
+
+# OGD 1.0 logger port: build outputs
+node_modules/
+src/utils/ogdlog.bundle.js
